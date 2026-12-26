@@ -20,11 +20,11 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
 /// Channels with application-side work for the driver, deduplicated: a
@@ -155,6 +155,35 @@ impl ChannelStream {
             cur: Bytes::new(),
         }
     }
+
+    /// Load the next non-empty chunk into `cur`; `false` at EOF. An empty
+    /// CHANNEL_DATA is legal and skipped: to a borrower it would read as EOF.
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let mut s = self.shared.lock();
+        while let Some(b) = s.to_app.pop_front() {
+            s.to_app_bytes -= b.len();
+            if s.starved && s.to_app_bytes <= s.rx_cap / 2 {
+                s.starved = false;
+                s.signal(); // room again: let the driver refill from the core
+            }
+            if !b.is_empty() {
+                drop(s);
+                self.cur = b;
+                return Poll::Ready(Ok(true));
+            }
+        }
+        if s.to_app_eof {
+            return Poll::Ready(Ok(false));
+        }
+        if s.aborted {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "ssh session ended",
+            )));
+        }
+        s.read_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
 }
 
 impl AsyncRead for ChannelStream {
@@ -171,28 +200,32 @@ impl AsyncRead for ChannelStream {
                 me.cur.advance(n);
                 return Poll::Ready(Ok(()));
             }
-            let mut s = me.shared.lock();
-            if let Some(b) = s.to_app.pop_front() {
-                s.to_app_bytes -= b.len();
-                if s.starved && s.to_app_bytes <= s.rx_cap / 2 {
-                    s.starved = false;
-                    s.signal(); // room again: let the driver refill from the core
-                }
-                drop(s);
-                me.cur = b;
-                continue;
-            }
-            if s.to_app_eof {
+            if !ready!(me.poll_chunk(cx))? {
                 return Poll::Ready(Ok(())); // EOF, after every queued byte
             }
-            if s.aborted {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "ssh session ended",
-                )));
-            }
-            s.read_waker = Some(cx.waker().clone());
-            return Poll::Pending;
+        }
+    }
+}
+
+/// Borrow the received chunk instead of copying it out: a relay can write a
+/// whole SSH packet's payload to its target in one call. Shares the read
+/// position with `AsyncRead`, so the two can be mixed.
+impl AsyncBufRead for ChannelStream {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let me = self.get_mut();
+        if me.cur.is_empty() {
+            ready!(me.poll_chunk(cx))?;
+        }
+        Poll::Ready(Ok(&me.cur))
+    }
+
+    fn consume(self: Pin<&mut Self>, n: usize) {
+        let me = self.get_mut();
+        debug_assert!(n <= me.cur.len(), "consumed past the borrowed chunk");
+        if n >= me.cur.len() {
+            me.cur = Bytes::new(); // let go of the chunk's allocation
+        } else {
+            me.cur.advance(n);
         }
     }
 }
@@ -244,5 +277,58 @@ impl Drop for ChannelStream {
         s.to_app.clear();
         s.to_app_bytes = 0;
         s.signal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    fn stream(rx_cap: usize, chunks: &[&'static [u8]]) -> ChannelStream {
+        let ready = Arc::new(ReadyList::new(Arc::new(Notify::new())));
+        let mut s = ChanShared::new(1, 64 * 1024, rx_cap, ready);
+        for c in chunks {
+            s.to_app_bytes += c.len();
+            s.to_app.push_back(Bytes::from_static(c));
+        }
+        ChannelStream::new(Arc::new(Mutex::new(s)))
+    }
+
+    #[tokio::test]
+    async fn borrowed_and_copied_reads_share_one_position() {
+        let mut s = stream(1024, &[b"abcdef", b"", b"ghi"]);
+        let base = s.fill_buf().await.unwrap().as_ptr();
+        s.consume(2);
+        let rest = s.fill_buf().await.unwrap();
+        assert_eq!(rest, b"cdef");
+        assert_eq!(rest.as_ptr(), base.wrapping_add(2), "must borrow the chunk, not copy it");
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"c");
+        assert_eq!(s.fill_buf().await.unwrap(), b"def");
+        s.consume(3);
+        // The empty chunk in between is not EOF.
+        assert_eq!(s.fill_buf().await.unwrap(), b"ghi");
+        s.consume(3);
+        s.shared.lock().to_app_eof = true;
+        assert!(s.fill_buf().await.unwrap().is_empty());
+        assert_eq!(s.read(&mut one).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn borrowed_reads_refill_and_report_abort() {
+        let mut s = stream(8, &[b"12345678"]);
+        s.shared.lock().starved = true;
+        assert_eq!(s.fill_buf().await.unwrap(), b"12345678");
+        {
+            let g = s.shared.lock();
+            assert!(!g.starved && g.queued, "draining the queue must ask the driver for more");
+        }
+        s.shared.lock().terminate(false);
+        // Bytes already borrowed stay readable; the abort shows up after them.
+        assert_eq!(s.fill_buf().await.unwrap().len(), 8);
+        s.consume(8);
+        assert_eq!(s.fill_buf().await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 }
