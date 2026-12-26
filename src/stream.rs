@@ -68,6 +68,8 @@ pub(crate) struct ChanShared {
     /// Only held after a write actually overlapped a seal, so the two buffers
     /// alternate instead of being regrown and freed on every pump (#585).
     pub spare: BytesMut,
+    /// Written to since the last idle sweep; see `release_idle`.
+    pub wrote: bool,
     pub from_app_fin: bool,
     /// The stream handle was dropped.
     pub dropped: bool,
@@ -95,6 +97,7 @@ impl ChanShared {
             starved: false,
             from_app: BytesMut::new(),
             spare: BytesMut::new(),
+            wrote: false,
             from_app_fin: false,
             dropped: false,
             closed: false,
@@ -115,6 +118,19 @@ impl ChanShared {
             self.ready.list.lock().push(self.id);
             self.ready.driver.notify_one();
         }
+    }
+    /// Idle sweep: free the write buffers of a channel nothing was written to
+    /// since the previous sweep. Returns whether it is still in use, i.e.
+    /// whether another sweep is needed.
+    pub fn release_idle(&mut self) -> bool {
+        if std::mem::take(&mut self.wrote) {
+            return true;
+        }
+        if self.from_app.is_empty() {
+            self.from_app = BytesMut::new();
+        }
+        self.spare = BytesMut::new();
+        false
     }
     pub fn wake_reader(&mut self) {
         if let Some(w) = self.read_waker.take() {
@@ -198,6 +214,11 @@ impl AsyncRead for ChannelStream {
                 let n = me.cur.len().min(buf.remaining());
                 buf.put_slice(&me.cur[..n]);
                 me.cur.advance(n);
+                if me.cur.is_empty() {
+                    // An emptied `Bytes` still owns its whole chunk (up to
+                    // 32 KiB); a channel that goes quiet must not keep it.
+                    me.cur = Bytes::new();
+                }
                 return Poll::Ready(Ok(()));
             }
             if !ready!(me.poll_chunk(cx))? {
@@ -243,6 +264,7 @@ impl AsyncWrite for ChannelStream {
         }
         let n = data.len().min(room);
         s.from_app.extend_from_slice(&data[..n]);
+        s.wrote = true;
         s.signal();
         Poll::Ready(Ok(n))
     }

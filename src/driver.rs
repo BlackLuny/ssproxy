@@ -135,6 +135,15 @@ impl Deadline {
 /// the whole spare, so this is also the read batch size.
 const READ_CHUNK: usize = 32 * 1024;
 
+/// Read size once the session has gone quiet. Enough for a keepalive or a
+/// small request; a read that fills it switches back to `READ_CHUNK`.
+const IDLE_READ_CHUNK: usize = 512;
+
+/// Buffers unused for a whole interval are freed, so they go one to two
+/// intervals after the last use. The timer runs only while something was in
+/// use: a session that stays idle is not woken by it.
+const IDLE_SWEEP: Duration = Duration::from_millis(500);
+
 /// Application state of every live channel, keyed by the core's local id.
 /// Dropping it — however the driver exits: clean close, error, timeout,
 /// cancellation, or the future being dropped mid-await — terminates every
@@ -214,7 +223,8 @@ where
     let ready = Arc::new(ReadyList::new(handle.notify.clone()));
     let mut chans = Chans::new(handle.live.clone());
     // Transport bytes land here directly; the core consumes whole frames from
-    // the front. Grown lazily: an idle session holds no read buffer.
+    // the front. Grown lazily; once the session goes quiet only
+    // `IDLE_READ_CHUNK` is kept.
     let mut inbuf = BytesMut::new();
 
     // Split so reads and writes interleave: a blocking full flush before every
@@ -224,6 +234,9 @@ where
     // nothing left to write, so a buffering transport sees the batch, not
     // every packet.
     let mut need_flush = false;
+    // Transport bytes moved since the last idle sweep.
+    let mut io_active = false;
+    let mut small_read = false;
 
     // Pending rejected-auth timer: (fire time). When it elapses we send FAILURE.
     let mut auth_reject_at: Option<Instant> = None;
@@ -233,6 +246,7 @@ where
     let mut idle_dl = Deadline::new();
     let mut keepalive_dl = Deadline::new();
     let mut rekey_dl = Deadline::new();
+    let mut sweep_dl = Deadline::new();
     let now = Instant::now();
     kex_dl.arm(now, Some(base.kex_timeout));
     auth_dl.arm(now, base.auth_timeout);
@@ -372,10 +386,21 @@ where
 
         // 4. Compute the next deadline and wait for progress. Reads, writes and
         //    timers race so neither direction can wedge the other.
-        let next = [kex_dl.at, auth_dl.at, idle_dl.at, keepalive_dl.at, rekey_dl.at, auth_reject_at]
-            .into_iter()
-            .flatten()
-            .min();
+        if io_active && sweep_dl.at.is_none() {
+            sweep_dl.arm(Instant::now(), Some(IDLE_SWEEP));
+        }
+        let next = [
+            kex_dl.at,
+            auth_dl.at,
+            idle_dl.at,
+            keepalive_dl.at,
+            rekey_dl.at,
+            sweep_dl.at,
+            auth_reject_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let next = if debug_tick() {
             let tick = Instant::now() + Duration::from_secs(1);
             Some(next.map_or(tick, |n| n.min(tick)))
@@ -412,8 +437,9 @@ where
         let want_write = conn.wants_write();
         let want_flush = !want_write && need_flush;
         if read_allowed {
-            if inbuf.capacity() - inbuf.len() < READ_CHUNK {
-                inbuf.reserve(READ_CHUNK);
+            let chunk = if small_read { IDLE_READ_CHUNK } else { READ_CHUNK };
+            if inbuf.capacity() - inbuf.len() < chunk {
+                inbuf.reserve(chunk);
             }
         } else if inbuf.is_empty() {
             inbuf = BytesMut::new();
@@ -430,6 +456,7 @@ where
                 Ok(Io::Wrote(n)) => {
                     conn.consume_out(n);
                     need_flush = true;
+                    io_active = true;
                 }
                 Ok(Io::Flushed) => need_flush = false,
                 Err(e) => return finish(conn, &mut chans, e.into()),
@@ -473,10 +500,30 @@ where
                     }
                     rekey_dl.arm(now, base.rekey_interval);
                 }
+                if fired(&mut sweep_dl, now) {
+                    let was_active = std::mem::take(&mut io_active);
+                    let mut again = was_active;
+                    // Per channel, so idle channels of a busy session count too.
+                    for sh in chans.map.values() {
+                        again |= sh.lock().release_idle();
+                    }
+                    if !was_active && inbuf.is_empty() {
+                        inbuf = BytesMut::new();
+                        small_read = true;
+                        conn.shrink_idle();
+                    }
+                    if again {
+                        sweep_dl.arm(now, Some(IDLE_SWEEP));
+                    }
+                }
             }
             r = rd.read_buf(&mut inbuf), if read_allowed => match r {
                 Ok(0) => return finish(conn, &mut chans, Error::Closed),
-                Ok(_) => {
+                Ok(n) => {
+                    io_active = true;
+                    if n >= IDLE_READ_CHUNK {
+                        small_read = false;
+                    }
                     if let Err(e) = conn.process_from(&mut inbuf) {
                         if !e.is_benign() {
                             return finish(conn, &mut chans, e);
