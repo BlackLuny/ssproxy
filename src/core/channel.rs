@@ -45,7 +45,12 @@ pub struct Channel {
     pub send_window: u32,
     /// Our receive window (how much the peer may still send).
     pub recv_window: u32,
+    /// Full size of our window; grows, see `Connection::on_window_probe_reply`.
     pub recv_max: u32,
+    /// Bytes received over the channel's life.
+    pub rx_total: u64,
+    /// `rx_total` when the last window probe finished.
+    pub probed_at: u64,
     pub peer_max_packet: u32,
     pub local_max_packet: u32,
     /// Peer bytes not yet handed out (`take_inbound` / `inbound_front`).
@@ -86,6 +91,8 @@ impl Channel {
             send_window,
             recv_window,
             recv_max: recv_window,
+            rx_total: 0,
+            probed_at: 0,
             peer_max_packet,
             local_max_packet,
             in_q: VecDeque::new(),
@@ -116,8 +123,8 @@ impl Channel {
     ///
     /// Credit is restored to `recv_max - unacked`: everything the peer sent
     /// that the application has consumed. That is replenishment, not growth —
-    /// `recv_max` is fixed when the channel opens — so it must not be gated on
-    /// any session-level allowance. Throttling it here (an earlier
+    /// growing `recv_max` is a separate, budgeted step — so it must not be gated
+    /// on any session-level allowance. Throttling it here (an earlier
     /// `min(recv_window + budget_room)` did exactly that) wedges the channel:
     /// once the window hits zero with an exhausted allowance, no adjust is ever
     /// produced again and the peer waits forever.

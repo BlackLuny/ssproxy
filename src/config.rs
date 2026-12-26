@@ -76,13 +76,20 @@ pub struct Config {
     pub max_packet: u32,
     /// Initial per-channel receive window.
     pub window_initial: u32,
-    /// Ceiling on a channel's receive window: the advertised window is
-    /// `min(window_initial, window_max)`. It is fixed for the channel's life —
-    /// window credit is replenished, never grown, so this is a hard cap on the
-    /// bytes one channel may keep in flight.
+    /// Ceiling on a channel's receive window, and hard cap on the bytes one
+    /// channel may keep in flight. A channel opens with
+    /// `min(window_initial, window_max)`.
+    ///
+    /// Growth is off by default: with `window_max <= window_initial` every
+    /// window keeps the size it opened with. Set it higher and a channel
+    /// doubles towards it while its peer fills most of a window per round
+    /// trip, so a long path is not held to `window_initial` per RTT.
     pub window_max: u32,
     /// Sum of full-size channel windows in one session. Channels opened past
-    /// it get `window_floor` instead of being refused.
+    /// it get `window_floor` instead of being refused, so this is not a hard
+    /// cap on the memory of a session. Growth beyond
+    /// `window_initial` stops at half of this, which leaves the other half for
+    /// channels yet to open.
     pub window_budget: u64,
     /// Receive window for channels opened once `window_budget` is spent. A
     /// proxy client multiplexes many connections over one session; refusing
@@ -132,7 +139,7 @@ impl Default for Config {
             algorithms: Algorithms::default(),
             max_packet: 32 * 1024,
             window_initial: 2 * 1024 * 1024,
-            window_max: 16 * 1024 * 1024,
+            window_max: 2 * 1024 * 1024,
             window_budget: 64 * 1024 * 1024,
             window_floor: 256 * 1024,
             max_channels: 4096,
