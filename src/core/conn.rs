@@ -1942,7 +1942,9 @@ mod tests {
     #[test]
     fn no_window_probe_during_key_exchange() {
         let mut c = Connection::client(Arc::new(ClientConfig::new("u", "p")));
-        let mut s = Connection::server(Arc::new(ServerConfig::new(HostKey::generate())));
+        let mut sc = ServerConfig::new(HostKey::generate());
+        sc.base.window_max = 16 * 1024 * 1024;
+        let mut s = Connection::server(Arc::new(sc));
         let mut id = None;
         let mut opened = false;
         while id.is_none() {

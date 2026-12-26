@@ -91,16 +91,24 @@ fn cfg(f: impl FnOnce(&mut ServerConfig)) -> ServerConfig {
     sc
 }
 
+/// Growth switched on, up to 16 MiB; it is off by default.
+fn growing(f: impl FnOnce(&mut ServerConfig)) -> ServerConfig {
+    cfg(|sc| {
+        sc.base.window_max = 16 * MIB as u32;
+        f(sc);
+    })
+}
+
 #[test]
-fn window_limited_upload_outgrows_the_initial_window() {
-    // Fixed at 2 MiB: one window per round trip, whatever the path could do.
-    let (mut p, c, s) = Path::new(cfg(|sc| sc.base.window_max = sc.base.window_initial), usize::MAX);
+fn windows_grow_only_when_enabled() {
+    // By default one 2 MiB window per round trip, whatever the path could do.
+    let (mut p, c, s) = Path::new(cfg(|_| {}), usize::MAX);
     p.run(c, s, 12);
     let fixed = p.run(c, s, 10) / 10;
     assert_eq!(p.s.channel_recv_max(s) as u64, 2 * MIB);
     assert!(fixed <= 2 * MIB + 64 * 1024, "{fixed} bytes per RTT");
 
-    let (mut p, c, s) = Path::new(cfg(|_| {}), usize::MAX);
+    let (mut p, c, s) = Path::new(growing(|_| {}), usize::MAX);
     p.run(c, s, 12);
     assert_eq!(p.s.channel_recv_max(s) as u64, 16 * MIB);
     let grown = p.run(c, s, 10) / 10;
@@ -110,19 +118,19 @@ fn window_limited_upload_outgrows_the_initial_window() {
 #[test]
 fn slow_path_and_lagging_application_keep_the_initial_window() {
     // ~0.8 MiB per round trip: the 2 MiB window is not the limit.
-    let (mut p, c, s) = Path::new(cfg(|_| {}), 8 * 1024);
+    let (mut p, c, s) = Path::new(growing(|_| {}), 8 * 1024);
     p.run(c, s, 30);
     assert_eq!(p.s.channel_recv_max(s) as u64, 2 * MIB);
 
     // Nobody reads: the peer stops after one window and stays there.
-    let (mut p, c, s) = Path::new(cfg(|_| {}), usize::MAX);
+    let (mut p, c, s) = Path::new(growing(|_| {}), usize::MAX);
     for _ in 0..10 * RTT {
         p.tick(c, s, 0);
     }
     assert_eq!(p.s.channel_recv_max(s) as u64, 2 * MIB);
 
     // The application sets the pace, at 0.6 of a window per round trip.
-    let (mut p, c, s) = Path::new(cfg(|_| {}), usize::MAX);
+    let (mut p, c, s) = Path::new(growing(|_| {}), usize::MAX);
     for _ in 0..30 * RTT {
         p.tick(c, s, 12_500);
     }
@@ -131,7 +139,7 @@ fn slow_path_and_lagging_application_keep_the_initial_window() {
 
 #[test]
 fn growth_stops_at_half_the_budget_and_is_returned_on_close() {
-    let (mut p, c, s) = Path::new(cfg(|sc| sc.base.window_budget = 16 * MIB), usize::MAX);
+    let (mut p, c, s) = Path::new(growing(|sc| sc.base.window_budget = 16 * MIB), usize::MAX);
     p.run(c, s, 20);
     assert_eq!(p.s.channel_recv_max(s) as u64, 8 * MIB);
     // Room is left for a full-size window on the next channel.
@@ -152,7 +160,7 @@ fn growth_stops_at_half_the_budget_and_is_returned_on_close() {
 /// exchange nor get lost around one, and every byte still arrives.
 #[test]
 fn growth_survives_rekeys() {
-    let (mut p, c, s) = Path::new(cfg(|sc| sc.base.rekey_bytes = 5 * MIB), usize::MAX);
+    let (mut p, c, s) = Path::new(growing(|sc| sc.base.rekey_bytes = 5 * MIB), usize::MAX);
     let got = p.run(c, s, 60);
     assert!(p.s.channel_recv_max(s) as u64 > 2 * MIB);
     assert!(got > 60 * 2 * MIB, "{got}");
@@ -184,11 +192,7 @@ fn floor_channel_after_budget_returns(sc: ServerConfig) -> u32 {
 #[test]
 fn fixed_windows_stay_fixed_for_floor_channels_too() {
     let budget = |sc: &mut ServerConfig| sc.base.window_budget = 4 * MIB;
-    let fixed = cfg(|sc| {
-        budget(sc);
-        sc.base.window_max = sc.base.window_initial;
-    });
-    assert_eq!(floor_channel_after_budget_returns(fixed), 256 * 1024);
+    assert_eq!(floor_channel_after_budget_returns(cfg(budget)), 256 * 1024);
     // With growth on, the same channel does recover.
-    assert_eq!(floor_channel_after_budget_returns(cfg(budget)) as u64, 2 * MIB);
+    assert_eq!(floor_channel_after_budget_returns(growing(budget)) as u64, 2 * MIB);
 }
