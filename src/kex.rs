@@ -1,7 +1,7 @@
 //! Key exchange methods: shared-secret computation for both roles.
 
+use aws_lc_rs::{agreement, rand::SystemRandom};
 use rand::rngs::OsRng;
-use rand::RngCore;
 
 use crate::crypto::HashAlg;
 use crate::error::{Error, Result};
@@ -92,49 +92,49 @@ fn mpint(raw: &[u8]) -> Vec<u8> {
     v
 }
 
-macro_rules! ecdh_server {
-    ($krate:ident, $q_c:expr) => {{
-        use $krate::elliptic_curve::sec1::ToEncodedPoint;
-        let peer = $krate::PublicKey::from_sec1_bytes($q_c)
-            .map_err(|_| Error::Crypto("ecdh point"))?;
-        let secret = $krate::ecdh::EphemeralSecret::random(&mut OsRng);
-        let q_s = secret.public_key().to_encoded_point(false).as_bytes().to_vec();
-        let shared = secret.diffie_hellman(&peer);
-        Ok((q_s, mpint(shared.raw_secret_bytes().as_slice())))
-    }};
+/// Ephemeral agreement: our public value and the raw shared secret. aws-lc
+/// rejects malformed points and an all-zero X25519 result.
+fn agree(alg: &'static agreement::Algorithm, peer: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let err = |_| Error::Crypto("key agreement");
+    let secret = agreement::EphemeralPrivateKey::generate(alg, &SystemRandom::new()).map_err(err)?;
+    let public = secret.compute_public_key().map_err(err)?;
+    let shared = agreement::agree_ephemeral(
+        secret,
+        &agreement::UnparsedPublicKey::new(alg, peer),
+        Error::Crypto("peer key share"),
+        |k| Ok(k.to_vec()),
+    )?;
+    Ok((public.as_ref().to_vec(), shared))
 }
 
 /// Server side: returns `(Q_S, K)` where `K` is encoded for the exchange hash.
+///
+/// Runs on aws-lc. The client role below stays on the RustCrypto crates, so
+/// `client_server_agree` checks the two implementations against each other.
 pub fn server_exchange(algo: KexAlgo, q_c: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let ecdh = |alg| agree(alg, q_c).map(|(q_s, k)| (q_s, mpint(&k)));
     match algo {
-        KexAlgo::Curve25519Sha256 | KexAlgo::Curve25519Sha256Libssh => {
-            let (s, q_s) = x25519_keypair();
-            let k = x25519_shared(s, q_c)?;
-            Ok((q_s.to_vec(), mpint(&k)))
-        }
+        KexAlgo::Curve25519Sha256 | KexAlgo::Curve25519Sha256Libssh => ecdh(&agreement::X25519),
         #[cfg(feature = "ecdh")]
-        KexAlgo::EcdhSha2NistP256 => ecdh_server!(p256, q_c),
+        KexAlgo::EcdhSha2NistP256 => ecdh(&agreement::ECDH_P256),
         #[cfg(feature = "ecdh")]
-        KexAlgo::EcdhSha2NistP384 => ecdh_server!(p384, q_c),
+        KexAlgo::EcdhSha2NistP384 => ecdh(&agreement::ECDH_P384),
         #[cfg(feature = "ecdh")]
-        KexAlgo::EcdhSha2NistP521 => ecdh_server!(p521, q_c),
+        KexAlgo::EcdhSha2NistP521 => ecdh(&agreement::ECDH_P521),
         #[cfg(feature = "mlkem")]
         KexAlgo::MlKem768X25519Sha256 => {
-            use ml_kem::kem::TryKeyInit;
+            use aws_lc_rs::kem;
             if q_c.len() != mlkem::PK_LEN + 32 {
                 return Err(Error::Crypto("mlkem client blob len"));
             }
             let (pq_pk, x_pk) = q_c.split_at(mlkem::PK_LEN);
-            let ek = ml_kem::EncapsulationKey768::new_from_slice(pq_pk)
+            let ek = kem::EncapsulationKey::new(&kem::ML_KEM_768, pq_pk)
                 .map_err(|_| Error::Crypto("mlkem public key"))?;
-            let mut m = [0u8; 32];
-            OsRng.fill_bytes(&mut m);
-            let (ct, k_pq) = ek.encapsulate_deterministic(&m.into());
-            let (s, x_pub) = x25519_keypair();
-            let k_x = x25519_shared(s, x_pk)?;
-            let digest = HashAlg::Sha256.digest_parts(&[k_pq.as_slice(), &k_x]);
+            let (ct, k_pq) = ek.encapsulate().map_err(|_| Error::Crypto("mlkem encapsulate"))?;
+            let (x_pub, k_x) = agree(&agreement::X25519, x_pk)?;
+            let digest = HashAlg::Sha256.digest_parts(&[k_pq.as_ref(), &k_x]);
             let mut q_s = Vec::with_capacity(mlkem::CT_LEN + 32);
-            q_s.extend_from_slice(ct.as_slice());
+            q_s.extend_from_slice(ct.as_ref());
             q_s.extend_from_slice(&x_pub);
             let mut k = Vec::with_capacity(36);
             wire::put_bytes(&mut k, &digest);
@@ -188,6 +188,7 @@ impl ClientKex {
             #[cfg(feature = "mlkem")]
             KexAlgo::MlKem768X25519Sha256 => {
                 use ml_kem::kem::{FromSeed, KeyExport};
+                use rand::RngCore;
                 let mut seed = [0u8; 64];
                 OsRng.fill_bytes(&mut seed);
                 let (dk, ek) = ml_kem::MlKem768::from_seed(&seed.into());
@@ -273,5 +274,18 @@ mod tests {
         assert!(server_exchange(KexAlgo::Curve25519Sha256, &[1u8; 31]).is_err());
         #[cfg(feature = "ecdh")]
         assert!(server_exchange(KexAlgo::EcdhSha2NistP256, &[4u8; 65]).is_err());
+        #[cfg(feature = "ecdh")]
+        for algo in [KexAlgo::EcdhSha2NistP256, KexAlgo::EcdhSha2NistP384, KexAlgo::EcdhSha2NistP521] {
+            assert!(server_exchange(algo, &[]).is_err());
+            assert!(server_exchange(algo, &[4u8; 10]).is_err());
+        }
+        #[cfg(feature = "mlkem")]
+        {
+            let (_, mut q) = ClientKex::start(KexAlgo::MlKem768X25519Sha256);
+            assert!(server_exchange(KexAlgo::MlKem768X25519Sha256, &q[1..]).is_err());
+            // A coefficient above the ML-KEM modulus (FIPS 203 §7.2 check).
+            q[..3].fill(0xff);
+            assert!(server_exchange(KexAlgo::MlKem768X25519Sha256, &q).is_err());
+        }
     }
 }

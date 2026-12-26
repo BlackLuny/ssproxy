@@ -1,15 +1,20 @@
-use ed25519_dalek::{Signer, SigningKey};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{self as lc, Ed25519KeyPair, KeyPair};
+use rand::RngCore;
 
 use crate::error::{Error, Result};
 use crate::wire;
 
 enum Key {
-    Ed25519(SigningKey),
+    Ed25519 { pair: Ed25519KeyPair, seed: [u8; 32] },
     #[cfg(feature = "pubkey")]
     Ecdsa(ssh_key::PrivateKey),
-    /// Both digests are prepared at load; signing never re-derives CRT params.
     #[cfg(feature = "pubkey")]
-    Rsa {
+    Rsa(Box<lc::RsaKeyPair>),
+    /// RSA keys aws-lc does not take (below 2048 bits, unusual sizes). Slower,
+    /// but such a host key has always been accepted and must keep working.
+    #[cfg(feature = "pubkey")]
+    RsaFallback {
         sha512: rsa::pkcs1v15::SigningKey<sha2::Sha512>,
         sha256: rsa::pkcs1v15::SigningKey<sha2::Sha256>,
     },
@@ -28,19 +33,19 @@ impl HostKey {
     pub const ALGORITHM: &'static str = "ssh-ed25519";
 
     pub fn generate() -> Self {
-        Self::from_signing(SigningKey::generate(&mut rand::rngs::OsRng))
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        Self::from_seed(&seed)
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        Self::from_signing(SigningKey::from_bytes(seed))
-    }
-
-    fn from_signing(signing: SigningKey) -> Self {
+        let pair = Ed25519KeyPair::from_seed_unchecked(seed)
+            .expect("every 32-byte seed is a valid Ed25519 key");
         let mut blob = Vec::with_capacity(51);
         wire::put_str(&mut blob, Self::ALGORITHM);
-        wire::put_bytes(&mut blob, signing.verifying_key().as_bytes());
+        wire::put_bytes(&mut blob, pair.public_key().as_ref());
         Self {
-            key: Key::Ed25519(signing),
+            key: Key::Ed25519 { pair, seed: *seed },
             blob,
             key_type: Self::ALGORITHM,
             algorithms: &[Self::ALGORITHM],
@@ -93,10 +98,7 @@ impl HostKey {
                 )
                 .map_err(|_| Error::Crypto("host key: invalid RSA key"))?;
                 (
-                    Key::Rsa {
-                        sha512: rsa::pkcs1v15::SigningKey::new(private.clone()),
-                        sha256: rsa::pkcs1v15::SigningKey::new(private),
-                    },
+                    rsa_key(private)?,
                     "ssh-rsa",
                     &["rsa-sha2-512", "rsa-sha2-256"],
                 )
@@ -113,7 +115,7 @@ impl HostKey {
     /// Ed25519 seed; `None` for other key types.
     pub fn seed(&self) -> Option<[u8; 32]> {
         match &self.key {
-            Key::Ed25519(k) => Some(k.to_bytes()),
+            Key::Ed25519 { seed, .. } => Some(*seed),
             #[cfg(feature = "pubkey")]
             _ => None,
         }
@@ -135,7 +137,7 @@ impl HostKey {
             return Err(Error::Crypto("host key: algorithm not supported by this key"));
         }
         let sig: Vec<u8> = match &self.key {
-            Key::Ed25519(k) => k.sign(data).to_bytes().to_vec(),
+            Key::Ed25519 { pair, .. } => pair.sign(data).as_ref().to_vec(),
             #[cfg(feature = "pubkey")]
             Key::Ecdsa(k) => {
                 let s: ssh_key::Signature = signature::Signer::try_sign(k, data)
@@ -143,7 +145,19 @@ impl HostKey {
                 s.as_bytes().to_vec()
             }
             #[cfg(feature = "pubkey")]
-            Key::Rsa { sha512, sha256 } => {
+            Key::Rsa(k) => {
+                let alg = if algo == "rsa-sha2-512" {
+                    &lc::RSA_PKCS1_SHA512
+                } else {
+                    &lc::RSA_PKCS1_SHA256
+                };
+                let mut sig = vec![0u8; k.public_modulus_len()];
+                k.sign(alg, &SystemRandom::new(), data, &mut sig)
+                    .map_err(|_| Error::Crypto("host key: rsa sign"))?;
+                sig
+            }
+            #[cfg(feature = "pubkey")]
+            Key::RsaFallback { sha512, sha256 } => {
                 use signature::{RandomizedSigner, SignatureEncoding};
                 // Randomized = blinded private-key operation.
                 let mut rng = rand::rngs::OsRng;
@@ -170,6 +184,22 @@ impl HostKey {
         }
         s
     }
+}
+
+/// `private` has already been validated (`n == p * q`, consistent exponents).
+#[cfg(feature = "pubkey")]
+fn rsa_key(private: rsa::RsaPrivateKey) -> Result<Key> {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let der = private
+        .to_pkcs1_der()
+        .map_err(|_| Error::Crypto("host key: invalid RSA key"))?;
+    Ok(match lc::RsaKeyPair::from_der(der.as_bytes()) {
+        Ok(pair) => Key::Rsa(Box::new(pair)),
+        Err(_) => Key::RsaFallback {
+            sha512: rsa::pkcs1v15::SigningKey::new(private.clone()),
+            sha256: rsa::pkcs1v15::SigningKey::new(private),
+        },
+    })
 }
 
 impl std::fmt::Debug for HostKey {
@@ -222,6 +252,26 @@ mod tests {
             }
             assert!(hk.sign("ssh-dss", msg).is_err(), "{name}: unsupported algo must fail");
         }
+    }
+
+    /// 1024-bit keys are outside what aws-lc signs with; they still serve.
+    #[test]
+    fn small_rsa_key_falls_back() {
+        use signature::Verifier;
+        let private = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).unwrap();
+        let public = rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(private.to_public_key());
+        let hk = HostKey {
+            key: rsa_key(private).unwrap(),
+            blob: Vec::new(),
+            key_type: "ssh-rsa",
+            algorithms: &["rsa-sha2-512", "rsa-sha2-256"],
+        };
+        assert!(matches!(hk.key, Key::RsaFallback { .. }));
+        let blob = hk.sign("rsa-sha2-512", b"m").unwrap();
+        let sig = rsa::pkcs1v15::Signature::try_from(&blob[blob.len() - 128..]).unwrap();
+        public.verify(b"m", &sig).unwrap();
+        let hk = HostKey::from_openssh_pem(FIXTURES[4].1).unwrap();
+        assert!(matches!(hk.key, Key::Rsa(_)), "a 2048-bit key must take the fast path");
     }
 
     #[test]
