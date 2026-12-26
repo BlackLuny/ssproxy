@@ -42,9 +42,11 @@ impl ReadyList {
         }
     }
 
-    /// Take everything queued so far.
-    pub fn take(&self) -> Vec<u32> {
-        std::mem::take(&mut *self.list.lock())
+    /// Move everything queued so far into `ids`, which must be empty. The two
+    /// lists trade places, so neither is reallocated per wake-up.
+    pub fn take_into(&self, ids: &mut Vec<u32>) {
+        debug_assert!(ids.is_empty());
+        std::mem::swap(&mut *self.list.lock(), ids);
     }
 }
 

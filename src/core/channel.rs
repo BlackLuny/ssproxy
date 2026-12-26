@@ -1,7 +1,32 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use bytes::Bytes;
+
+/// Hasher for maps keyed by local channel id. We hand the ids out ourselves,
+/// in sequence, so a peer cannot steer them into collisions and the keyed
+/// SipHash default buys nothing — while a packet costs a dozen lookups.
+#[derive(Clone, Copy, Default)]
+pub struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(self.0 as u32 ^ b as u32);
+        }
+    }
+    fn write_u32(&mut self, id: u32) {
+        // Fibonacci hashing: spreads consecutive ids over the high bits the
+        // table uses as control bytes.
+        self.0 = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type IdMap<V> = HashMap<u32, V, BuildHasherDefault<IdHasher>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelKind {
@@ -141,7 +166,7 @@ impl Channel {
 /// the old channel's application state: a CLOSE and a fresh OPEN can land in
 /// one read, before the driver has looked at either.
 pub struct ChannelTable {
-    map: HashMap<u32, Channel>,
+    map: IdMap<Channel>,
     next_id: u32,
     dirty: VecDeque<u32>,
     max_channels: u32,
@@ -150,7 +175,7 @@ pub struct ChannelTable {
 impl ChannelTable {
     pub fn new(max_channels: u32) -> Self {
         Self {
-            map: HashMap::new(),
+            map: IdMap::default(),
             next_id: 0,
             dirty: VecDeque::new(),
             max_channels,
