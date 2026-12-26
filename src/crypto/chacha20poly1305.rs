@@ -48,13 +48,13 @@ impl ChaCha20Poly1305Ssh {
         // aws-lc authenticates over `encrypted_length || ciphertext` and decrypts
         // only the payload, deliberately leaving the length field encrypted. Our
         // contract (see `DirectionKeys::open`) is that the length is plaintext on
-        // return, so recover it here. Must be read before `open_in_place` borrows
-        // the buffer; the value itself is independent of the payload decryption.
-        let enc_len: [u8; 4] = pkt
-            .get(..4)
-            .and_then(|s| s.try_into().ok())
+        // return. The caller sized `pkt` from that very length (`read_length`), so
+        // write it back from there instead of running the cipher for it again.
+        let plain_len = pkt
+            .len()
+            .checked_sub(4)
+            .map(|n| (n as u32).to_be_bytes())
             .ok_or(Error::Crypto("chacha short packet"))?;
-        let plain_len = self.opening.decrypt_packet_length(seq, enc_len);
         self.opening
             .open_in_place(seq, pkt, tag)
             .map_err(|_| Error::Crypto("poly1305 tag"))?;

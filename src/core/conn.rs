@@ -1242,7 +1242,7 @@ impl Connection {
         Ok(())
     }
 
-    fn on_channel_data(&mut self, payload: Bytes) -> Result<()> {
+    fn on_channel_data(&mut self, mut payload: Bytes) -> Result<()> {
         if payload.len() < 9 {
             return Err(Error::protocol("short channel data"));
         }
@@ -1251,7 +1251,10 @@ impl Connection {
         if payload.len() < 9 + dlen {
             return Err(Error::protocol("truncated channel data"));
         }
-        let data = payload.slice(9..9 + dlen);
+        // Trim in place: `slice` would allocate a shared header per packet.
+        bytes::Buf::advance(&mut payload, 9);
+        payload.truncate(dlen);
+        let data = payload;
         if let Some(ch) = self.channels.get_mut(local) {
             if dlen as u32 > ch.recv_window {
                 return Err(Error::protocol("window exceeded"));

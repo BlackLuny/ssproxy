@@ -2,7 +2,6 @@
 //! `direct-tcpip` channels as [`ChannelStream`]s. The protocol core stays
 //! sans-IO; this is the only place `.await` happens.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +13,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::{Instant, Sleep};
 
 use crate::config::ServerConfig;
+use crate::core::channel::IdMap;
 use crate::core::conn::{Connection, Event};
 use crate::error::{Error, Result};
 use crate::proto::SSH_DISCONNECT_BY_APPLICATION;
@@ -149,7 +149,7 @@ const IDLE_SWEEP: Duration = Duration::from_millis(500);
 /// cancellation, or the future being dropped mid-await — terminates every
 /// stream so no reader or writer is left pending forever.
 struct Chans {
-    map: HashMap<u32, Arc<Mutex<ChanShared>>>,
+    map: IdMap<Arc<Mutex<ChanShared>>>,
     clean: bool,
     /// Channels that still had application data when the output soft limit
     /// stopped them. Nothing on the channel itself changes when the socket
@@ -163,7 +163,7 @@ struct Chans {
 impl Chans {
     fn new(live: Arc<AtomicUsize>) -> Self {
         Self {
-            map: HashMap::new(),
+            map: IdMap::default(),
             clean: false,
             out_blocked: Vec::new(),
             live,
@@ -222,6 +222,7 @@ where
     let mut conn = Connection::server(cfg);
     let ready = Arc::new(ReadyList::new(handle.notify.clone()));
     let mut chans = Chans::new(handle.live.clone());
+    let mut ready_ids = Vec::new();
     // Transport bytes land here directly; the core consumes whole frames from
     // the front. Grown lazily; once the session goes quiet only
     // `IDLE_READ_CHUNK` is kept.
@@ -361,7 +362,8 @@ where
                 pump_one(&mut conn, &mut chans, id);
             }
         }
-        for id in ready.take() {
+        ready.take_into(&mut ready_ids);
+        for id in ready_ids.drain(..) {
             pump_one(&mut conn, &mut chans, id);
         }
         while let Some(id) = conn.next_dirty() {
