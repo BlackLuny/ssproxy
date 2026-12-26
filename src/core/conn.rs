@@ -1451,8 +1451,13 @@ impl Connection {
     }
 
     /// How much `id`'s window may grow now: doubling, capped by `window_max`,
-    /// and only inside the first half of the session budget.
+    /// and only inside the first half of the session budget. Never when windows
+    /// are configured fixed, not even for a channel that opened at
+    /// `window_floor`.
     fn window_growth(&self, id: u32) -> u32 {
+        if self.cfg.window_max <= self.cfg.window_initial {
+            return 0;
+        }
         let Some(ch) = self.channels.get(id) else {
             return 0;
         };

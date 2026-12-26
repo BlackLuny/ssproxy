@@ -80,10 +80,12 @@ pub struct Config {
     /// `min(window_initial, window_max)` and doubles towards this while its
     /// peer fills most of a window per round trip, so a long path is not held
     /// to `window_initial` per RTT. Hard cap on the bytes one channel may keep
-    /// in flight; set it to `window_initial` to keep windows fixed.
+    /// in flight; set it to `window_initial` to keep every window at the size
+    /// it opened with.
     pub window_max: u32,
     /// Sum of full-size channel windows in one session. Channels opened past
-    /// it get `window_floor` instead of being refused. Growth beyond
+    /// it get `window_floor` instead of being refused, so this is not a hard
+    /// cap on the memory of a session. Growth beyond
     /// `window_initial` stops at half of this, which leaves the other half for
     /// channels yet to open.
     pub window_budget: u64,

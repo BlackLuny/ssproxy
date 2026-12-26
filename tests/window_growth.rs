@@ -157,3 +157,38 @@ fn growth_survives_rekeys() {
     assert!(p.s.channel_recv_max(s) as u64 > 2 * MIB);
     assert!(got > 60 * 2 * MIB, "{got}");
 }
+
+/// A channel opened at `window_floor` because the budget was spent, after the
+/// channels that spent it have closed.
+fn floor_channel_after_budget_returns(sc: ServerConfig) -> u32 {
+    // A finite rate: a window this small must not arrive all in one tick, or
+    // the probe is answered before the data its credit allows.
+    let (mut p, c, s) = Path::new(sc, 64 * 1024);
+    let mut open = |p: &mut Path, port| {
+        let id = p.c.open_direct_tcpip("h", port).unwrap();
+        p.run(c, s, 3);
+        (id, p.opened.take().expect("channel accepted"))
+    };
+    let (c2, s2) = open(&mut p, 2);
+    let (c3, s3) = open(&mut p, 3);
+    assert_eq!(p.s.channel_recv_max(s2) as u64, 2 * MIB);
+    assert_eq!(p.s.channel_recv_max(s3), 256 * 1024);
+    p.c.send_close(c).unwrap();
+    p.c.send_close(c2).unwrap();
+    p.run(c, s, 3);
+    assert!(!p.s.channel_alive(s) && !p.s.channel_alive(s2));
+    p.run(c3, s3, 20);
+    p.s.channel_recv_max(s3)
+}
+
+#[test]
+fn fixed_windows_stay_fixed_for_floor_channels_too() {
+    let budget = |sc: &mut ServerConfig| sc.base.window_budget = 4 * MIB;
+    let fixed = cfg(|sc| {
+        budget(sc);
+        sc.base.window_max = sc.base.window_initial;
+    });
+    assert_eq!(floor_channel_after_budget_returns(fixed), 256 * 1024);
+    // With growth on, the same channel does recover.
+    assert_eq!(floor_channel_after_budget_returns(cfg(budget)) as u64, 2 * MIB);
+}
