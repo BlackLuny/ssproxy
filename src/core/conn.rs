@@ -83,6 +83,13 @@ struct PendingKeys {
     recv: DirectionKeys,
 }
 
+/// A global request of ours the peer has yet to answer. RFC 4254 §4 answers
+/// carry no id: they arrive in request order.
+enum OutstandingRequest {
+    Keepalive,
+    WindowProbe { channel: u32, rx_total: u64 },
+}
+
 /// A frame whose length is known but whose body has not fully arrived. Kept so
 /// CTR-without-ETM head decryption (which mutates keystream) happens once.
 struct PartialFrame {
@@ -159,6 +166,8 @@ pub struct Connection {
     events: VecDeque<Event>,
     closed: bool,
     keepalive_outstanding: u32,
+    outstanding: VecDeque<OutstandingRequest>,
+    window_probe_running: bool,
 }
 
 impl Connection {
@@ -233,6 +242,8 @@ impl Connection {
             events: VecDeque::new(),
             closed: false,
             keepalive_outstanding: 0,
+            outstanding: VecDeque::new(),
+            window_probe_running: false,
             server: None,
             client: None,
             cfg,
@@ -901,6 +912,11 @@ impl Connection {
             SSH_MSG_GLOBAL_REQUEST => self.on_global_request(&payload),
             SSH_MSG_REQUEST_SUCCESS | SSH_MSG_REQUEST_FAILURE => {
                 self.keepalive_outstanding = 0;
+                if let Some(OutstandingRequest::WindowProbe { channel, rx_total }) =
+                    self.outstanding.pop_front()
+                {
+                    self.on_window_probe_reply(channel, rx_total);
+                }
                 Ok(())
             }
             SSH_MSG_CHANNEL_OPEN => self.on_channel_open(&payload),
@@ -1258,9 +1274,14 @@ impl Connection {
             }
             ch.recv_window -= dlen as u32;
             ch.unacked += dlen;
+            ch.rx_total += dlen as u64;
             ch.in_q.push_back(data);
+            let full_window = ch.rx_total - ch.probed_at >= ch.recv_max as u64;
             self.channels.mark(local);
             self.events.push_back(Event::ChannelData { local_id: local });
+            if full_window && !self.window_probe_running {
+                self.probe_window(local)?;
+            }
         }
         Ok(())
     }
@@ -1427,6 +1448,60 @@ impl Connection {
             wire::put_u32(&mut m, add);
             let _ = self.queue(&m);
         }
+    }
+
+    /// How much `id`'s window may grow now: doubling, capped by `window_max`,
+    /// and only inside the first half of the session budget.
+    fn window_growth(&self, id: u32) -> u32 {
+        let Some(ch) = self.channels.get(id) else {
+            return 0;
+        };
+        let add = ch.recv_max.min(self.cfg.window_max.saturating_sub(ch.recv_max));
+        if self.window_used + add as u64 > self.cfg.window_budget / 2 {
+            return 0;
+        }
+        add
+    }
+
+    /// Measure how much `id` receives in one round trip: ask the peer for an
+    /// answer now and count what arrives before it. No clock is involved. One
+    /// probe at a time, at most one per full window received, none once the
+    /// window cannot grow.
+    fn probe_window(&mut self, id: u32) -> Result<()> {
+        // Only transport messages may be sent between KEXINIT and NEWKEYS.
+        if self.kex_blocks_app || self.kex_in_progress() || self.window_growth(id) == 0 {
+            return Ok(());
+        }
+        let Some(rx_total) = self.channels.get(id).map(|c| c.rx_total) else {
+            return Ok(());
+        };
+        self.outstanding.push_back(OutstandingRequest::WindowProbe { channel: id, rx_total });
+        self.window_probe_running = true;
+        self.queue_keepalive_request()
+    }
+
+    /// Two thirds of a window or more in one round trip means the window, not
+    /// the path, sets the pace: double it. An application that lags holds the
+    /// credit back, so its channel receives less than that and is left alone.
+    fn on_window_probe_reply(&mut self, id: u32, rx_at_probe: u64) {
+        self.window_probe_running = false;
+        let add = self.window_growth(id);
+        let Some(ch) = self.channels.get_mut(id) else {
+            return;
+        };
+        ch.probed_at = ch.rx_total;
+        let per_rtt = ch.rx_total - rx_at_probe;
+        if per_rtt < ch.recv_max as u64 / 3 * 2 || add == 0 {
+            return;
+        }
+        ch.recv_max += add;
+        self.window_used += add as u64;
+        self.maybe_adjust_window(id);
+    }
+
+    /// Current full receive window of a channel.
+    pub fn channel_recv_max(&self, id: u32) -> u32 {
+        self.channels.get(id).map(|c| c.recv_max).unwrap_or(0)
     }
 
     /// How much application data we may hand to `send_data` right now.
@@ -1724,11 +1799,17 @@ impl Connection {
             return Ok(false);
         }
         self.keepalive_outstanding += 1;
+        self.outstanding.push_back(OutstandingRequest::Keepalive);
+        self.queue_keepalive_request()?;
+        Ok(true)
+    }
+
+    /// Every implementation answers this request, if only with a failure.
+    fn queue_keepalive_request(&mut self) -> Result<()> {
         let mut p = vec![SSH_MSG_GLOBAL_REQUEST];
         wire::put_str(&mut p, "keepalive@openssh.com");
         wire::put_bool(&mut p, true);
-        self.queue(&p)?;
-        Ok(true)
+        self.queue(&p)
     }
 
     pub fn disconnect(&mut self, reason: u32, msg: &str) {
@@ -1837,4 +1918,63 @@ fn exchange_hash(
     wire::put_bytes(&mut buf, q_s);
     buf.extend_from_slice(k);
     hash.digest_parts(&[&buf])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shuttle(from: &mut Connection, to: &mut Connection) {
+        let n = from.out_pending().len();
+        let bytes = from.out_pending().to_vec();
+        from.consume_out(n);
+        to.read_buf_mut().extend_from_slice(&bytes);
+        to.process_in().unwrap();
+    }
+
+    /// RFC 4253 §7.1: nothing but transport messages between our KEXINIT and
+    /// NEWKEYS, so data arriving in between must not trigger a probe.
+    #[test]
+    fn no_window_probe_during_key_exchange() {
+        let mut c = Connection::client(Arc::new(ClientConfig::new("u", "p")));
+        let mut s = Connection::server(Arc::new(ServerConfig::new(HostKey::generate())));
+        let mut id = None;
+        let mut opened = false;
+        while id.is_none() {
+            shuttle(&mut c, &mut s);
+            shuttle(&mut s, &mut c);
+            while let Some(ev) = s.pop_event() {
+                match ev {
+                    Event::AuthPassword { .. } => s.resolve_auth(true).unwrap(),
+                    Event::OpenDirectTcpIp { local_id, .. } => {
+                        s.accept_channel(local_id).unwrap();
+                        id = Some(local_id);
+                    }
+                    _ => {}
+                }
+            }
+            if c.authed() && !opened {
+                c.open_direct_tcpip("h", 1).unwrap();
+                opened = true;
+            }
+        }
+        let id = id.unwrap();
+        s.trigger_rekey().unwrap();
+        let queued = s.queued_out_bytes();
+        s.probe_window(id).unwrap();
+        assert_eq!(s.queued_out_bytes(), queued, "probe sent inside a key exchange");
+        assert!(!s.window_probe_running);
+
+        // Once the exchange is over the same call does probe, and the answer
+        // comes back.
+        while s.kex_in_progress() || c.kex_in_progress() {
+            shuttle(&mut s, &mut c);
+            shuttle(&mut c, &mut s);
+        }
+        s.probe_window(id).unwrap();
+        assert!(s.window_probe_running);
+        shuttle(&mut s, &mut c);
+        shuttle(&mut c, &mut s);
+        assert!(!s.window_probe_running && s.outstanding.is_empty());
+    }
 }
